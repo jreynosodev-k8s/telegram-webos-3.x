@@ -8,6 +8,10 @@ remote. It streams while it downloads, so nothing is stored permanently — neit
 
 > **Not affiliated with Telegram.** Personal project. Use Telegram under its own terms.
 
+> **Fork** of [arrietaoadrian/telegram-webos-3.x](https://github.com/arrietaoadrian/telegram-webos-3.x) (MIT). Adds:
+> direct range streaming for H.264 MP4 (no full download), a Podman/Quadlet deployment, env-based secrets and an IP
+> allowlist. See [deployment](docs/DESPLIEGUE.md), [decisions](docs/adr/README.md) and [roadmap](docs/ROADMAP.md) (Spanish).
+
 ---
 
 ## Why this architecture
@@ -74,7 +78,7 @@ Prebuilt `.ipk` packages are attached to every
 ```bash
 cd server
 npm install            # installs telegram (gramjs) and qrcode
-# edit config.json with your apiId and apiHash
+cp config.example.json config.json   # then set apiId and apiHash
 node server.js
 ```
 
@@ -85,7 +89,7 @@ On Android with Termux:
 ```bash
 pkg update && pkg install nodejs curl ffmpeg poppler -y
 cd ~ && mkdir tg-backend && cd tg-backend
-# copy server.js, package.json, config.json here, then:
+# copy server.js, lib/, package.json and config.example.json (as config.json) here, then:
 npm install
 nano config.json       # put your apiId/apiHash
 node server.js

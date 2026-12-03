@@ -2,9 +2,13 @@
 node_modules/
 npm-debug.log*
 
-# Sesión y archivos temporales (¡secreto, no subir!)
+# Secretos y datos de ejecución (¡no subir!)
+server/config.json
 server/session.txt
+server/server.log
 server/cache/
+*.env
+!*.env.example
 
 # Build del IPK
 app/bin/
@@ -13,3 +17,4 @@ app/bin/
 # Editor / OS
 .DS_Store
 Thumbs.db
+*.orig

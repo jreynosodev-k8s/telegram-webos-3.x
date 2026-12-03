@@ -1,0 +1,25 @@
+# Quadlet (Podman rootless). Copiar a ~/.config/containers/systemd/
+[Unit]
+Description=Telegram TV backend
+
+[Container]
+ContainerName=telegram-tv
+Image=localhost/telegram-tv:latest
+# Red del host: conserva la IP de origen, necesaria para ALLOWED_IPS.
+Network=host
+EnvironmentFile=%h/.config/telegram-tv/telegram-tv.env
+Volume=%h/.local/share/telegram-tv:/data:Z
+UserNS=keep-id:uid=1000,gid=1000
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=all
+NoNewPrivileges=true
+HealthCmd=node /app/healthcheck.js
+HealthInterval=1m
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
