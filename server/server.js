@@ -17,27 +17,33 @@ const { StringSession } = require('telegram/sessions');
 const QRCode = require('qrcode');
 const cp = require('child_process');
 
+const { parseRange, isAllowed, parseList } = require('./lib/net');
+
 const BASE = __dirname;
-const configPath = path.join(BASE, 'config.json');
-const SESSION_FILE = path.join(BASE, 'session.txt');
-const CACHE_DIR = path.join(BASE, 'cache');
+// DATA_DIR guarda sesión, caché y log (volumen persistente en contenedor).
+const DATA_DIR = process.env.DATA_DIR || BASE;
+const SESSION_FILE = path.join(DATA_DIR, 'session.txt');
+const CACHE_DIR = path.join(DATA_DIR, 'cache');
+const LOG_FILE = path.join(DATA_DIR, 'server.log');
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
 
-let config;
+// Las variables de entorno tienen prioridad sobre config.json (opcional).
+let config = {};
 try {
-    config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
 } catch (e) {
-    console.error('ERROR: no se pudo leer config.json');
-    process.exit(1);
+    if (e.code !== 'ENOENT') { console.error('ERROR: config.json inválido: ' + e.message); process.exit(1); }
 }
 
-if (!config.apiId || !config.apiHash || config.apiHash === 'PON_AQUI_TU_API_HASH') {
-    console.error('ERROR: edita config.json con tu apiId y apiHash reales.');
+const PORT = Number(process.env.PORT || config.port || 8080);
+const API_ID = Number(process.env.TG_API_ID || config.apiId);
+const API_HASH = String(process.env.TG_API_HASH || config.apiHash || '');
+const ALLOWED_IPS = parseList(process.env.ALLOWED_IPS);
+
+if (!API_ID || !API_HASH || API_HASH === 'PON_AQUI_TU_API_HASH') {
+    console.error('ERROR: define TG_API_ID y TG_API_HASH (o edita config.json).');
     process.exit(1);
 }
-
-const PORT = config.port || 8080;
-const API_ID = Number(config.apiId);
-const API_HASH = String(config.apiHash);
 
 if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
 
@@ -63,7 +69,10 @@ function cleanupCache() {
 // Escribe errores y avisos en server.log para poder diagnosticar.
 function logError(prefix, msg) {
     const line = new Date().toISOString() + ' [' + prefix + '] ' + String(msg) + '\n';
-    try { fs.appendFile(path.join(BASE, 'server.log'), line, function () {}); } catch (e) {}
+    try {
+        if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > LOG_MAX_BYTES) fs.renameSync(LOG_FILE, LOG_FILE + '.1');
+        fs.appendFile(LOG_FILE, line, function () {});
+    } catch (e) {}
     console.error(line.trim());
 }
 
@@ -73,7 +82,7 @@ const stringSession = new StringSession(sessionString);
 const client = new TelegramClient(stringSession, API_ID, API_HASH, { connectionRetries: 5 });
 
 function saveSession() {
-    try { fs.writeFileSync(SESSION_FILE, stringSession.save()); } catch (e) {}
+    try { fs.writeFileSync(SESSION_FILE, stringSession.save(), { mode: 0o600 }); } catch (e) {}
 }
 
 // ===== Estado de login =====
@@ -168,11 +177,12 @@ function serveImage(res, buf) {
 // de upload.GetFile dejan archivos corruptos que rompen pdftoppm después).
 async function safeDownloadMedia(msg, filePath) {
     const expected = getExpectedSize(msg);
+    const partPath = filePath + '.part';
     for (let attempt = 1; attempt <= 5; attempt++) {
         try {
-            await client.downloadMedia(msg, { outputFile: filePath });
+            await client.downloadMedia(msg, { outputFile: partPath });
             let size = 0;
-            try { size = fs.statSync(filePath).size; } catch (e) {}
+            try { size = fs.statSync(partPath).size; } catch (e) {}
             if (!size) throw new Error('downloaded file is empty');
             // Si quedó MUY por debajo del esperado (descarga cortada de verdad),
             // reintenta. Diferencias pequeñas son normales: Telegram a veces
@@ -182,11 +192,12 @@ async function safeDownloadMedia(msg, filePath) {
             }
             // Valida que el archivo se pueda leer (ffprobe/pdfinfo). Un archivo
             // truncado/corrupto falla aquí y se reintenta la descarga.
-            const valid = await isMediaFileValid(msg, filePath);
+            const valid = await isMediaFileValid(msg, partPath);
             if (!valid) throw new Error('downloaded file is corrupt');
+            fs.renameSync(partPath, filePath);
             return;
         } catch (e) {
-            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e2) {}
+            try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (e2) {}
             if (attempt === 5) throw e;
             logError('download', 'reintento ' + attempt + ' (' + e.message + ')');
             await new Promise(function (r) { setTimeout(r, 3000 * attempt); });
@@ -414,6 +425,60 @@ function classifyMedia(m) {
     return null;
 }
 
+// ===== Streaming directo desde Telegram (sin guardar en disco) =====
+const bigInt = require('big-integer');
+const STREAM_CHUNK = 512 * 1024;
+const streamCodecs = new Map();
+
+async function streamFromTelegram(req, res, msg, size) {
+    const range = parseRange(req.headers.range, size);
+    if (!range) { res.writeHead(416, { 'Content-Range': 'bytes */' + size }); res.end(); return; }
+    const { start, end, partial } = range;
+    const headers = {
+        'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1,
+        'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges'
+    };
+    if (partial) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
+    res.writeHead(partial ? 206 : 200, headers);
+    if (req.method === 'HEAD') { res.end(); return; }
+
+    let closed = false;
+    res.on('close', function () { closed = true; });
+    let skip = start % STREAM_CHUNK;
+    let left = end - start + 1;
+    try {
+        for await (const chunk of client.iterDownload({ file: msg.media, offset: bigInt(start - skip), requestSize: STREAM_CHUNK })) {
+            if (closed) break;
+            let data = skip ? chunk.subarray(skip) : chunk;
+            skip = 0;
+            if (data.length > left) data = data.subarray(0, left);
+            left -= data.length;
+            if (!res.write(data)) {
+                await new Promise(function (resolve) {
+                    function done() { res.removeListener('drain', done); res.removeListener('close', done); resolve(); }
+                    res.on('drain', done);
+                    res.on('close', done);
+                });
+            }
+            if (left <= 0 || closed) break;
+        }
+        res.end();
+    } catch (e) {
+        logError('stream', e.message);
+        res.destroy();
+    }
+}
+
+// Averigua el códec leyendo solo la cabecera, a través del propio streaming.
+async function probeStreamCodec(key, chatId, className, msgId) {
+    if (streamCodecs.has(key)) return streamCodecs.get(key);
+    const url = 'http://127.0.0.1:' + PORT + '/api/video?raw=1&chat=' + encodeURIComponent(chatId) +
+        '&className=' + encodeURIComponent(className) + '&msgId=' + msgId;
+    const codec = await probeVideoCodec(url);
+    if (codec) streamCodecs.set(key, codec);
+    return codec;
+}
+
 // Remuxea MKV -> MP4 (solo cambia el contenedor, sin recodificar). Requiere ffmpeg.
 function remuxMkv(inputPath, outputPath) {
     return new Promise((resolve, reject) => {
@@ -528,7 +593,17 @@ function pickThumb(m) {
     return valid[valid.length - 1];
 }
 
+// Tras reiniciar, gramjs no conoce los chats hasta listar los diálogos.
 async function getEntityById(id, className) {
+    try {
+        return await resolveEntity(id, className);
+    } catch (e) {
+        await client.getDialogs({});
+        return resolveEntity(id, className);
+    }
+}
+
+async function resolveEntity(id, className) {
     const nid = BigInt(id);
     if (className === 'Channel') {
         return await client.getEntity(new Api.PeerChannel({ channelId: nid }));
@@ -546,6 +621,12 @@ async function getEntityById(id, className) {
 const server = http.createServer(async function (req, res) {
     const u = new URL(req.url, 'http://localhost');
     const p = u.pathname;
+
+    if (!isAllowed(req.socket.remoteAddress, ALLOWED_IPS)) {
+        res.writeHead(403); res.end('forbidden');
+        return;
+    }
+    if (p === '/healthz') { sendJson(res, 200, { ok: true }); return; }
 
     // CORS preflight
     if (req.method === 'OPTIONS') {
@@ -573,7 +654,7 @@ const server = http.createServer(async function (req, res) {
         if (p === '/api/logs') {
             let content = '';
             try {
-                const logPath = path.join(BASE, 'server.log');
+                const logPath = LOG_FILE;
                 if (fs.existsSync(logPath)) content = fs.readFileSync(logPath, 'utf8');
             } catch (e) {}
             const lines = content.split('\n');
@@ -1004,6 +1085,17 @@ const server = http.createServer(async function (req, res) {
             logError('video', 'msgId=' + msgId + ' chat=' + chatId + ' type=' + (vi && vi.type) + ' mime=' + (vi && vi.mimeType));
             if (!vi || (vi.type !== 'video' && vi.type !== 'video_file')) { res.writeHead(404); res.end('not a video'); return; }
             const base = crypto.createHash('md5').update(chatId + ':' + msgId).digest('hex');
+            const size = getExpectedSize(msg);
+            if (vi.type === 'video' && /mp4/i.test(vi.mimeType) && size > 0) {
+                if (u.searchParams.get('raw') === '1') { await streamFromTelegram(req, res, msg, size); return; }
+                const sc = await probeStreamCodec(base, chatId, className, msgId);
+                if (sc === 'h264') {
+                    logError('video', 'streaming directo msgId=' + msgId + ' size=' + size);
+                    await streamFromTelegram(req, res, msg, size);
+                    return;
+                }
+                logError('video', 'sin streaming directo (codec=' + sc + ') msgId=' + msgId);
+            }
             let prepared;
             try {
                 prepared = await prepareVideo(msg, vi, base);
@@ -1071,12 +1163,22 @@ const server = http.createServer(async function (req, res) {
 
 server.listen(PORT, '0.0.0.0', function () {
     console.log('Telegram TV backend escuchando en http://0.0.0.0:' + PORT);
-    console.log('En el TV usa: http://IP_DEL_TELEFONO:' + PORT);
+    console.log('En el TV usa: http://IP_DEL_SERVIDOR:' + PORT);
 });
 
 // Limpieza de videos temporales: al arrancar y cada 10 minutos.
 cleanupCache();
 setInterval(cleanupCache, 10 * 60 * 1000);
+
+['SIGTERM', 'SIGINT'].forEach(function (signal) {
+    process.once(signal, function () {
+        server.close();
+        client.destroy().catch(function () {}).then(function () { process.exit(0); });
+        setTimeout(function () { process.exit(0); }, 5000).unref();
+    });
+});
+
+if (!ALLOWED_IPS.length) console.warn('AVISO: ALLOWED_IPS vacío; cualquiera en la red puede usar tu sesión de Telegram.');
 
 // Al arrancar, intenta validar la sesión guardada
 (async function () {
